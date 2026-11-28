@@ -1,0 +1,22 @@
+# Secrets
+.env
+
+# Virtual environments
+.venv/
+venv/
+myenv/
+
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Local data: vector store, chat history, transcript cache
+data/
+
+# Generated evaluation output (commit the reports you want to show, e.g. via git add -f)
+evaluation/results/
+
+# Misc
+*.zip
+.streamlit/
