@@ -32,6 +32,6 @@ TOP_K_BM25 = int(os.getenv("TOP_K_BM25", "8"))
 TOP_K_FINAL = int(os.getenv("TOP_K_FINAL", "5"))
 MAX_RERANK_CANDIDATES = int(os.getenv("MAX_RERANK_CANDIDATES", "30"))
 ENABLE_RERANKER = _bool("ENABLE_RERANKER", "true")
-ENABLE_QUERY_EXPANSION = _bool("ENABLE_QUERY_EXPANSION", "true")
+ENABLE_QUERY_EXPANSION = _bool("ENABLE_QUERY_EXPANSION", "false")  # measured: ~+1s/query for <1% nDCG gain (evaluation/RESULTS.md)
 
 MAX_TRANSCRIPT_CHARS = int(os.getenv("MAX_TRANSCRIPT_CHARS", "500000"))

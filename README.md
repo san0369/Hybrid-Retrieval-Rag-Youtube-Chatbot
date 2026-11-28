@@ -114,6 +114,17 @@ curl http://localhost:8000/videos
 
 ## Evaluation
 
+**Results** ([full tables](evaluation/RESULTS.md)), on 13 videos and 91 questions labelled with answer timestamps:
+
+| Config | MRR@5 | nDCG@5 | p50 latency |
+|---|---:|---:|---:|
+| Dense only | 0.716 | 0.697 | 12 ms |
+| Hybrid (dense + BM25, RRF) | 0.858 | 0.796 | 13 ms |
+| **Hybrid + cross-encoder reranker** | **0.937** | **0.857** | 449 ms |
+| + LLM query expansion | 0.942 | 0.862 | 1458 ms |
+
+Hybrid retrieval plus reranking raises MRR@5 by 31% over dense-only retrieval. Query expansion adds about 1 s per query for almost no gain.
+
 Retrieval is evaluated at the **chunk level**. Each question is labelled with the timestamp span that answers it, and a retrieved chunk counts as relevant when it comes from that video and overlaps the span. Because the labels are timestamps rather than chunk IDs, one question set works for every chunk size and overlap setting.
 
 Metrics: Hit@k, Recall@k, MRR@k, nDCG@k, plus p50/p95 retrieval latency.
