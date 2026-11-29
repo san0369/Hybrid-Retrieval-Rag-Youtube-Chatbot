@@ -6,7 +6,7 @@ A portfolio-ready Retrieval-Augmented Generation (RAG) application that lets you
 
 - YouTube transcript ingestion with language selection.
 - Timestamp-aware chunks and source metadata.
-- Persistent Chroma vector store.
+- Qdrant vector database with native hybrid search: dense + sparse (BM25) vectors fused with RRF inside the database, so any number of API workers can share one index.
 - Hybrid retrieval: dense vector similarity + BM25 keyword retrieval.
 - Optional cross-encoder reranking.
 - Grounded answer generation with `[S1]`, `[S2]` source labels.
@@ -17,7 +17,7 @@ A portfolio-ready Retrieval-Augmented Generation (RAG) application that lets you
 
 ## Architecture
 
-`YouTube captions -> timestamp-aware chunks -> Chroma + local embeddings -> hybrid retrieval (dense + BM25, RRF) -> cross-encoder reranker -> Gemini -> cited answer`
+`YouTube captions -> timestamp-aware chunks -> Qdrant (dense + sparse vectors) -> server-side hybrid search (RRF) -> cross-encoder reranker -> Gemini -> cited answer`
 
 `Streamlit UI -> FastAPI -> RAG service`
 
@@ -62,20 +62,30 @@ The embedding and reranker models run locally. On a machine with 8 GB RAM, the f
 
    Open `.env` and replace `GOOGLE_API_KEY=replace_me` with your actual key. Never commit `.env` or share your key.
 
-5. Start the API in terminal 1:
+5. Start Qdrant (needs Docker; data persists in the container volume):
+
+   ```powershell
+   docker run -d -p 6333:6333 -v qdrant_storage:/qdrant/storage qdrant/qdrant
+   ```
+
+   No Docker? Set `QDRANT_URL=` (empty) in `.env` to use embedded local storage instead.
+
+   Moving from an older Chroma-based version? Your cached transcripts are enough to rebuild the index: `python -m app.reindex`.
+
+6. Start the API in terminal 1:
 
    ```powershell
    uvicorn app.api:app --reload
    ```
 
-6. Start the UI in terminal 2:
+7. Start the UI in terminal 2:
 
    ```powershell
    .\.venv\Scripts\Activate.ps1
    streamlit run app/ui.py
    ```
 
-7. Open:
+8. Open:
    - Streamlit UI: http://localhost:8501
    - API docs: http://localhost:8000/docs
    - Health check: http://localhost:8000/health
@@ -184,7 +194,7 @@ The first build can take several minutes because of Python dependencies and mode
 - The reranker is optional and may require extra RAM. If it fails to initialize, the retrieval code falls back to the hybrid candidate scores.
 - Conversation messages are displayed in the Streamlit session, but this starter does not implement durable per-user conversation memory. The `session_id` is a request/session identifier, not a database-backed conversation store.
 - CORS is permissive for local development. Restrict allowed origins and add authentication before public deployment.
-- Chroma is used for simpler local setup. Qdrant can be substituted later if you want a separately hosted vector database.
+- Vectors live in Qdrant (server mode via Docker Compose). Setting `QDRANT_URL=` (empty) falls back to embedded single-process storage, which is for quick local dev only and cannot be shared by several API workers.
 - Treat retrieved transcript content as untrusted input. Do not let retrieved text execute tools or override system instructions.
 
 ## Suggested next improvements

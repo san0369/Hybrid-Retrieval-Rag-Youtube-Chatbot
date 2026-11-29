@@ -4,19 +4,19 @@ import logging
 import re
 import threading
 import uuid
+import zlib
+from collections import Counter
 from functools import lru_cache
-from pathlib import Path
-from typing import Optional, Sequence
+from typing import Optional
 
 from langchain_core.documents import Document
-from langchain_chroma import Chroma
 from langchain_huggingface import HuggingFaceEmbeddings
 from langchain_google_genai import ChatGoogleGenerativeAI
-from rank_bm25 import BM25Okapi
+from qdrant_client import QdrantClient, models
 from sentence_transformers import CrossEncoder
 
 from app.config import (
-    CHROMA_COLLECTION, CHROMA_DIR, EMBEDDING_MODEL, RERANKER_MODEL,
+    COLLECTION_NAME, QDRANT_API_KEY, QDRANT_PATH, QDRANT_URL, EMBEDDING_MODEL, RERANKER_MODEL,
     LLM_MODEL, LLM_TEMPERATURE, GOOGLE_API_KEY, TOP_K_VECTOR, TOP_K_BM25, TOP_K_FINAL,
     MAX_RERANK_CANDIDATES, ENABLE_RERANKER, ENABLE_QUERY_EXPANSION,
     MAX_TRANSCRIPT_CHARS, CHUNK_CHARS, CHUNK_OVERLAP,
@@ -98,21 +98,34 @@ def build_chunks(
     ]
 
 
-def doc_key(doc: Document) -> tuple:
-    m = doc.metadata
-    return (m.get("video_id"), m.get("start_seconds"), m.get("end_seconds"))
+DENSE, SPARSE = "dense", "bm25"
+BM25_K1, BM25_B, BM25_AVG_DOC_TOKENS = 1.2, 0.75, 170  # avg tokens in a ~1000-char chunk
 
 
-def rrf_fuse(ranked_lists: Sequence[Sequence[Document]], k: int = RRF_K) -> list[tuple[Document, float]]:
-    """Reciprocal Rank Fusion: score(d) = sum over lists of 1 / (k + rank_d)."""
-    docs: dict[tuple, Document] = {}
-    scores: dict[tuple, float] = {}
-    for ranked in ranked_lists:
-        for rank, doc in enumerate(ranked, start=1):
-            key = doc_key(doc)
-            docs.setdefault(key, doc)
-            scores[key] = scores.get(key, 0.0) + 1.0 / (k + rank)
-    return sorted(((docs[key], s) for key, s in scores.items()), key=lambda x: x[1], reverse=True)
+def _token_id(token: str) -> int:
+    return zlib.crc32(token.encode("utf-8"))  # stable across processes, fits Qdrant's u32 index
+
+
+def sparse_vector(text: str) -> models.SparseVector:
+    """BM25 term-frequency weights for a chunk. Qdrant multiplies by IDF (Modifier.IDF) at query time."""
+    tokens = _tokenize(text)
+    counts = Counter(tokens)
+    norm = BM25_K1 * (1 - BM25_B + BM25_B * len(tokens) / BM25_AVG_DOC_TOKENS)
+    weights: dict[int, float] = {}
+    for tok, tf in counts.items():
+        weights[_token_id(tok)] = tf * (BM25_K1 + 1) / (tf + norm)
+    return models.SparseVector(indices=list(weights), values=list(weights.values()))
+
+
+def sparse_query(text: str) -> models.SparseVector:
+    """Query side: one unit weight per unique term."""
+    ids = list(dict.fromkeys(_token_id(t) for t in _tokenize(text)))
+    return models.SparseVector(indices=ids, values=[1.0] * len(ids))
+
+
+def chunk_point_id(video_id: str, index: int) -> str:
+    """Deterministic UUID so re-indexing a video overwrites its old points."""
+    return str(uuid.uuid5(uuid.NAMESPACE_URL, f"{video_id}:{index}"))
 
 
 @lru_cache(maxsize=4)
@@ -193,40 +206,70 @@ def _extract_text(content) -> str:
 
 
 class RAGService:
-    """Hybrid (dense + BM25) retrieval over timestamped transcript chunks, plus grounded generation.
+    """Hybrid (dense + sparse/BM25) retrieval over timestamped transcript chunks, plus grounded generation.
 
-    The default constructor uses the persistent store. Passing ``persist_dir=None``
-    builds a throwaway in-memory index, which the evaluation harness uses to compare
-    chunking and embedding settings without touching your real data.
+    Chunks live in a single Qdrant collection with two named vectors per point: ``dense``
+    (embedding) and ``bm25`` (sparse term weights; Qdrant applies IDF server-side).
+    Hybrid search and Reciprocal Rank Fusion run inside Qdrant, so there is no
+    in-process keyword index to rebuild and any number of API workers can share one store.
+
+    ``in_memory=True`` builds a throwaway index (used by the evaluation harness to compare
+    chunking and embedding settings without touching your real data).
     """
 
     def __init__(
         self,
         *,
-        collection_name: str = CHROMA_COLLECTION,
-        persist_dir: Optional[Path] = CHROMA_DIR,
+        collection_name: str = COLLECTION_NAME,
+        in_memory: bool = False,
         embedding_model: str = EMBEDDING_MODEL,
         chunk_chars: int = CHUNK_CHARS,
         chunk_overlap: float = CHUNK_OVERLAP,
     ):
-        self._lock = threading.RLock()
+        self.collection_name = collection_name
         self.embedding_model = embedding_model
         self.chunk_chars = chunk_chars
         self.chunk_overlap = chunk_overlap
         self.embeddings = _embeddings(embedding_model)
-        if persist_dir is not None:
-            Path(persist_dir).mkdir(parents=True, exist_ok=True)
-        self.vectorstore = Chroma(
-            collection_name=collection_name,
-            embedding_function=self.embeddings,
-            persist_directory=str(persist_dir) if persist_dir is not None else None,
-        )
+        self.client = self._connect(in_memory)
+        self._remote = bool(QDRANT_URL) and not in_memory
         self.llm = None
-        self._bm25_docs: list[Document] = []
-        self._bm25: Optional[BM25Okapi] = None
-        # BM25 is rebuilt from Chroma (the single source of truth) instead of a
-        # separate pickle, so the two indexes can never drift apart.
-        self._refresh_bm25()
+        self._ensure_collection()
+
+    @staticmethod
+    def _connect(in_memory: bool) -> QdrantClient:
+        if in_memory:
+            return QdrantClient(":memory:")
+        if QDRANT_URL:
+            return QdrantClient(url=QDRANT_URL, api_key=QDRANT_API_KEY, timeout=30)
+        QDRANT_PATH.mkdir(parents=True, exist_ok=True)
+        return QdrantClient(path=str(QDRANT_PATH))
+
+    def _ensure_collection(self) -> None:
+        if self.client.collection_exists(self.collection_name):
+            existing = self.client.get_collection(self.collection_name).config.params.vectors
+            size = existing[DENSE].size if isinstance(existing, dict) and DENSE in existing else None
+            dim = len(self.embeddings.embed_query("dimension probe"))
+            if size != dim:
+                raise RuntimeError(
+                    f"Collection '{self.collection_name}' stores {size}-dim vectors but "
+                    f"{self.embedding_model} produces {dim}. Re-index with `python -m app.reindex` "
+                    "after dropping the collection, or point COLLECTION_NAME at a new one."
+                )
+            return
+        dim = len(self.embeddings.embed_query("dimension probe"))
+        self.client.create_collection(
+            collection_name=self.collection_name,
+            vectors_config={DENSE: models.VectorParams(size=dim, distance=models.Distance.COSINE)},
+            sparse_vectors_config={SPARSE: models.SparseVectorParams(modifier=models.Modifier.IDF)},
+        )
+        if self._remote:  # payload indexes only exist on a real Qdrant server
+            self.client.create_payload_index(
+                self.collection_name, field_name="video_id", field_schema=models.PayloadSchemaType.KEYWORD
+            )
+
+    def drop_collection(self) -> None:
+        self.client.delete_collection(self.collection_name)
 
     # ------------------------------------------------------------------ models
 
@@ -247,19 +290,45 @@ class RAGService:
 
     # --------------------------------------------------------------- indexing
 
+    @staticmethod
+    def _video_filter(video_ids: Optional[list[str]]) -> Optional[models.Filter]:
+        if not video_ids:
+            return None
+        return models.Filter(must=[models.FieldCondition(key="video_id", match=models.MatchAny(any=video_ids))])
+
+    def _scroll(self, flt: Optional[models.Filter] = None, payload=True):
+        """Yield every point matching ``flt`` (paged), without vectors."""
+        offset = None
+        while True:
+            points, offset = self.client.scroll(
+                self.collection_name, scroll_filter=flt, limit=256,
+                with_payload=payload, with_vectors=False, offset=offset,
+            )
+            yield from points
+            if offset is None:
+                return
+
     def index_transcript(self, video_id: str, title: str, snippets: list[dict]) -> int:
         """Chunk and (re)index one video's snippets. Returns the number of chunks written."""
         url = f"https://www.youtube.com/watch?v={video_id}"
         chunks = build_chunks(snippets, video_id, title, url, self.chunk_chars, self.chunk_overlap)
-        # Stable IDs let a re-ingest replace the old chunks instead of duplicating them.
-        ids = [f"{video_id}_{i}" for i in range(len(chunks))]
-        with self._lock:
-            old_ids = self.vectorstore.get(where={"video_id": video_id}, include=[]).get("ids", [])
-            if old_ids:
-                self.vectorstore.delete(ids=old_ids)
-            if chunks:
-                self.vectorstore.add_documents(chunks, ids=ids)
-            self._refresh_bm25()
+        # Delete-then-insert makes re-ingesting a video idempotent.
+        self.client.delete(
+            self.collection_name, points_selector=models.FilterSelector(filter=self._video_filter([video_id]))
+        )
+        if not chunks:
+            return 0
+        vectors = self.embeddings.embed_documents([c.page_content for c in chunks])
+        points = [
+            models.PointStruct(
+                id=chunk_point_id(video_id, i),
+                vector={DENSE: vec, SPARSE: sparse_vector(c.page_content)},
+                payload={**c.metadata, "text": c.page_content},
+            )
+            for i, (c, vec) in enumerate(zip(chunks, vectors))
+        ]
+        for i in range(0, len(points), 128):
+            self.client.upsert(self.collection_name, points=points[i:i + 128], wait=True)
         return len(chunks)
 
     def ingest_youtube(self, url: str, language: str = "en", force: bool = False) -> dict:
@@ -267,12 +336,10 @@ class RAGService:
         video_id = extract_video_id(url)
 
         if not force:
-            with self._lock:
-                existing = self.vectorstore.get(where={"video_id": video_id}, include=["metadatas"])
-            if existing.get("ids"):
-                metas = existing.get("metadatas") or []
-                existing_title = next((m["title"] for m in metas if m and m.get("title")), video_id)
-                return {"video_id": video_id, "title": existing_title, "chunks_added": 0, "already_indexed": True}
+            existing = list(self._scroll(self._video_filter([video_id]), payload=["title"]))
+            if existing:
+                title = next((p.payload["title"] for p in existing if p.payload.get("title")), video_id)
+                return {"video_id": video_id, "title": title, "chunks_added": 0, "already_indexed": True}
 
         record = load_or_fetch_transcript(video_id, language=language, refresh=force)
         snippets = record["snippets"]
@@ -282,70 +349,35 @@ class RAGService:
         n = self.index_transcript(video_id, record["title"], snippets)
         return {"video_id": video_id, "title": record["title"], "chunks_added": n}
 
-    def _refresh_bm25(self):
-        with self._lock:
-            result = self.vectorstore.get(include=["documents", "metadatas"])
-            self._bm25_docs = [
-                Document(page_content=doc, metadata=meta or {})
-                for doc, meta in zip(result.get("documents") or [], result.get("metadatas") or [])
-            ]
-            self._bm25 = (
-                BM25Okapi([_tokenize(d.page_content) or [""] for d in self._bm25_docs])
-                if self._bm25_docs else None
-            )
+    @staticmethod
+    def _to_doc(payload: dict) -> Document:
+        meta = {k: v for k, v in payload.items() if k != "text"}
+        return Document(page_content=payload.get("text", ""), metadata=meta)
 
     @property
     def all_chunks(self) -> list[Document]:
-        return list(self._bm25_docs)
+        return [self._to_doc(p.payload) for p in self._scroll()]
 
     def list_videos(self) -> list[dict]:
-        with self._lock:
-            result = self.vectorstore.get(include=["metadatas"])
         grouped = {}
-        for meta in result.get("metadatas") or []:
-            vid = (meta or {}).get("video_id")
+        for p in self._scroll(payload=["video_id", "title", "url"]):
+            vid = p.payload.get("video_id")
             if vid:
                 grouped[vid] = {
                     "video_id": vid,
-                    "title": meta.get("title", vid),
-                    "url": meta.get("url", f"https://www.youtube.com/watch?v={vid}"),
+                    "title": p.payload.get("title", vid),
+                    "url": p.payload.get("url", f"https://www.youtube.com/watch?v={vid}"),
                 }
         return list(grouped.values())
 
     def delete_video(self, video_id: str) -> dict:
-        with self._lock:
-            old_ids = self.vectorstore.get(where={"video_id": video_id}, include=[]).get("ids", [])
-            if old_ids:
-                self.vectorstore.delete(ids=old_ids)
-                self._refresh_bm25()
-            return {"video_id": video_id, "deleted_chunks": len(old_ids)}
+        flt = self._video_filter([video_id])
+        n = self.client.count(self.collection_name, count_filter=flt, exact=True).count
+        if n:
+            self.client.delete(self.collection_name, points_selector=models.FilterSelector(filter=flt))
+        return {"video_id": video_id, "deleted_chunks": n}
 
     # -------------------------------------------------------------- retrieval
-
-    def _dense_search(self, query: str, video_ids: Optional[list[str]], k: int) -> list[Document]:
-        with self._lock:
-            results = self.vectorstore.similarity_search_with_score(
-                query, k=k, filter={"video_id": {"$in": video_ids}} if video_ids else None
-            )
-        return [doc for doc, _distance in results]
-
-    def _bm25_search(self, query: str, video_ids: Optional[list[str]], k: int) -> list[Document]:
-        with self._lock:
-            bm25, docs = self._bm25, self._bm25_docs
-        if not bm25 or not docs:
-            return []
-        scores = bm25.get_scores(_tokenize(query))
-        allowed = set(video_ids) if video_ids else None
-        out: list[Document] = []
-        # Filter *before* truncating so a video filter can't starve the result list.
-        for idx in sorted(range(len(docs)), key=lambda i: scores[i], reverse=True):
-            if scores[idx] <= 0:
-                break
-            if allowed is None or docs[idx].metadata.get("video_id") in allowed:
-                out.append(docs[idx])
-                if len(out) >= k:
-                    break
-        return out
 
     def _expand_query(self, question: str) -> list[str]:
         """Generate up to 2 alternative phrasings of the question using the LLM."""
@@ -372,12 +404,13 @@ class RAGService:
     ) -> list[tuple[Document, float]]:
         """Retrieve the ``top_k`` most relevant chunks.
 
-        Pipeline: [query + LLM rephrasings] x [dense, BM25] -> one RRF fusion
-        -> cross-encoder rerank of the fused candidates against the *original* question.
+        Pipeline: [query + optional LLM rephrasings] x [dense, sparse] searched in Qdrant,
+        fused there with RRF in a single round trip, then (optionally) reranked by a
+        cross-encoder against the *original* question.
 
-        ``expansions`` lets callers supply pre-computed rephrasings (the evaluator
-        does this so every config sees identical queries and the LLM is called once).
-        Returned scores are reranker logits when reranking is on, otherwise RRF scores.
+        ``expansions`` lets callers supply pre-computed rephrasings (the evaluator does this so
+        every config sees identical queries). Returned scores are reranker logits when
+        reranking is on, otherwise Qdrant's RRF scores.
         """
         if not (use_dense or use_bm25):
             raise ValueError("At least one of use_dense / use_bm25 must be enabled.")
@@ -393,21 +426,38 @@ class RAGService:
             except Exception as exc:
                 logger.warning("Query expansion failed, using the original question only: %s", exc)
 
-        depth_dense = max(TOP_K_VECTOR, top_k)
-        depth_bm25 = max(TOP_K_BM25, top_k)
-        ranked_lists: list[list[Document]] = []
-        for q in queries:
-            if use_dense:
-                ranked_lists.append(self._dense_search(q, video_ids, depth_dense))
-            if use_bm25:
-                ranked_lists.append(self._bm25_search(q, video_ids, depth_bm25))
+        flt = self._video_filter(video_ids)
+        prefetch: list[models.Prefetch] = []
+        if use_dense:
+            for vec in self.embeddings.embed_documents(queries):
+                prefetch.append(models.Prefetch(query=vec, using=DENSE, filter=flt, limit=max(TOP_K_VECTOR, top_k)))
+        if use_bm25:
+            for q in queries:
+                sv = sparse_query(q)
+                if sv.indices:
+                    prefetch.append(models.Prefetch(query=sv, using=SPARSE, filter=flt, limit=max(TOP_K_BM25, top_k)))
+        if not prefetch:
+            return []
 
-        fused = rrf_fuse(ranked_lists)
+        limit = MAX_RERANK_CANDIDATES if use_reranker else top_k
+        if len(prefetch) == 1:
+            # Single ranked list: no fusion needed; query it directly.
+            only = prefetch[0]
+            result = self.client.query_points(
+                self.collection_name, query=only.query, using=only.using, query_filter=flt,
+                limit=limit, with_payload=True,
+            )
+        else:
+            result = self.client.query_points(
+                self.collection_name, prefetch=prefetch,
+                query=models.RrfQuery(rrf=models.Rrf(k=RRF_K)), limit=limit, with_payload=True,
+            )
+        fused = [(self._to_doc(p.payload), float(p.score)) for p in result.points]
         if not fused:
             return []
 
         if use_reranker:
-            candidates = [doc for doc, _ in fused[:MAX_RERANK_CANDIDATES]]
+            candidates = [doc for doc, _ in fused]
             try:
                 scores = self._get_reranker().predict([(question, d.page_content) for d in candidates])
                 fused = sorted(zip(candidates, map(float, scores)), key=lambda x: x[1], reverse=True)
@@ -415,10 +465,6 @@ class RAGService:
                 logger.warning("Reranker failed, falling back to RRF order: %s", exc)
 
         return fused[:top_k]
-
-    # Backwards-compatible alias
-    def _retrieve(self, question: str, video_ids: Optional[list[str]], top_k: int):
-        return self.retrieve(question, video_ids, top_k)
 
     # ------------------------------------------------------------- generation
 

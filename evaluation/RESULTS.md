@@ -48,6 +48,30 @@ Reproduce with `python -m app.evaluation run evaluation/questions.json` and the 
 | all-MiniLM-L6-v2 | Hybrid + reranker | 0.978 | 0.861 | 0.937 | 0.857 | 439 ms |
 | bge-small-en-v1.5 | Hybrid + reranker | 0.978 | 0.877 | 0.937 | **0.866** | 438 ms |
 
+## 5. Vector database migration: Chroma + in-process BM25 → Qdrant
+
+The same 91 questions, same chunking (1000 chars, 15% overlap) and same embedding model, run against the original
+implementation (embedded Chroma, BM25 rebuilt in Python, fusion in Python) and the Qdrant implementation
+(dense + sparse vectors, hybrid search and RRF (k = 60) executed inside Qdrant).
+
+| Config | Store | MRR@5 | nDCG@5 | p50 latency |
+|---|---|---:|---:|---:|
+| Hybrid | Chroma + Python BM25 | 0.858 | 0.796 | 13 ms |
+| Hybrid | Qdrant (in-memory client) | 0.841 | 0.782 | 36 ms |
+| Hybrid + reranker (default) | Chroma + Python BM25 | 0.937 | 0.857 | 449 ms |
+| Hybrid + reranker (default) | Qdrant (in-memory client) | 0.942 | 0.858 | 530 ms |
+
+Retrieval quality is unchanged for the default pipeline (the reranker absorbs the small difference in first-stage ranking;
+Qdrant's BM25 weights use server-side IDF without the exact smoothing of `rank_bm25`). Hybrid without the reranker
+is about 0.014 nDCG lower, which is inside this test set's noise level. Latency rises slightly
+because retrieval is now a database call instead of an in-process lookup.
+
+What changed operationally: the API now runs with several workers sharing one Qdrant index (verified with
+`uvicorn --workers 2` and parallel `/ask` requests), ingesting a video is no longer followed by an
+O(N) rebuild of an in-memory BM25 index, and the index survives API restarts and redeploys independently of the application.
+
+`python -m app.reindex` rebuilds the index from the cached transcripts.
+
 ## Findings
 
 1. **Hybrid retrieval plus a cross-encoder reranker is the best pipeline.** Compared with dense-only retrieval it raises MRR@5 from 0.716 to 0.937 (+31%) and nDCG@5 from 0.697 to 0.857 (+23%), at a cost of about 440 ms of CPU time per query.

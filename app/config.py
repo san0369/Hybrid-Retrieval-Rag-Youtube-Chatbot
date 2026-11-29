@@ -11,9 +11,13 @@ def _bool(name: str, default: str) -> bool:
 
 ROOT_DIR = Path(__file__).resolve().parents[1]
 DATA_DIR = Path(os.getenv("DATA_DIR", ROOT_DIR / "data"))
-CHROMA_DIR = Path(os.getenv("CHROMA_DIR", DATA_DIR / "chroma"))
+# Vector DB. A URL talks to a Qdrant server (production); empty = embedded local storage in
+# QDRANT_PATH (single process only, for quick local dev without Docker).
+QDRANT_URL = os.getenv("QDRANT_URL", "http://localhost:6333")
+QDRANT_API_KEY = os.getenv("QDRANT_API_KEY") or None
+QDRANT_PATH = Path(os.getenv("QDRANT_PATH", DATA_DIR / "qdrant"))
 TRANSCRIPT_DIR = Path(os.getenv("TRANSCRIPT_DIR", DATA_DIR / "transcripts"))
-CHROMA_COLLECTION = os.getenv("CHROMA_COLLECTION", "youtube_transcripts")
+COLLECTION_NAME = os.getenv("COLLECTION_NAME", "youtube_transcripts")
 
 # Models
 EMBEDDING_MODEL = os.getenv("EMBEDDING_MODEL", "sentence-transformers/all-MiniLM-L6-v2")

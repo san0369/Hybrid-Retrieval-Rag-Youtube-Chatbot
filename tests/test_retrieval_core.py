@@ -1,18 +1,13 @@
 import math
 
 import pytest
-from langchain_core.documents import Document
 
 from app.evaluation import Span, _locate_span, is_relevant, score_ranking
-from app.rag import build_chunks, rrf_fuse
+from app.rag import RAGService, build_chunks, chunk_point_id, sparse_query, sparse_vector
 
 
 def _snippets(n, text_len=100, dur=5.0):
     return [{"text": "x" * text_len, "start": i * dur, "end": (i + 1) * dur} for i in range(n)]
-
-
-def _doc(vid, start, end):
-    return Document(page_content=f"{vid}-{start}", metadata={"video_id": vid, "start_seconds": start, "end_seconds": end})
 
 
 # ----------------------------------------------------------------- chunking
@@ -42,18 +37,76 @@ def test_empty_snippets():
     assert build_chunks([], "v", "t", "u") == []
 
 
-# ---------------------------------------------------------------------- RRF
+# ------------------------------------------------------------ sparse vectors
 
-def test_rrf_rewards_agreement_across_lists():
-    a, b, c = _doc("v", 0, 1), _doc("v", 1, 2), _doc("v", 2, 3)
-    fused = rrf_fuse([[a, b, c], [b, c, a]])
-    assert fused[0][0] is b or fused[0][0].metadata == b.metadata
-    assert math.isclose(fused[0][1], 1 / 62 + 1 / 61)
+def test_sparse_vector_term_weights_saturate_and_normalise_length():
+    short = sparse_vector("apple apple banana")
+    long = sparse_vector("apple apple banana " + "filler " * 300)
+    assert len(short.indices) == len(short.values) == 2
+    # Same term counts, but the long chunk is penalised by length normalisation.
+    apple = sparse_query("apple").indices[0]
+    weight = lambda sv: dict(zip(sv.indices, sv.values))[apple]
+    assert weight(long) < weight(short)
+    # Term-frequency saturation: 2 occurrences weigh less than 2x one occurrence.
+    one, two = sparse_vector("apple").values[0], sparse_vector("apple apple").values[0]
+    assert one < two < 2 * one
 
 
-def test_rrf_dedupes_by_chunk_identity():
-    a1, a2 = _doc("v", 0, 1), _doc("v", 0, 1)
-    assert len(rrf_fuse([[a1], [a2]])) == 1
+def test_sparse_query_dedupes_terms_and_is_stable():
+    q = sparse_query("Apple apple BANANA")
+    assert len(q.indices) == 2 and q.values == [1.0, 1.0]
+    assert sparse_query("apple").indices[0] in sparse_vector("an apple a day").indices
+
+
+def test_point_ids_are_deterministic():
+    assert chunk_point_id("v", 3) == chunk_point_id("v", 3)
+    assert chunk_point_id("v", 3) != chunk_point_id("v", 4)
+    assert chunk_point_id("v", 3) != chunk_point_id("w", 3)
+
+
+# ------------------------------------------------- Qdrant (in-memory) integration
+
+@pytest.fixture(scope="module")
+def svc():
+    s = RAGService(collection_name="test_idx", in_memory=True, chunk_chars=200, chunk_overlap=0.0)
+    topics = {
+        "vid_space": "The Voyager probe left the solar system carrying a golden record of earth sounds.",
+        "vid_cook": "Whisk the eggs with sugar then fold in flour to make a light sponge cake batter.",
+        "vid_bank": "A bank run happens when depositors panic and withdraw their savings all at once.",
+    }
+    for vid, sentence in topics.items():
+        snippets = [{"text": sentence, "start": float(i * 5), "end": float(i * 5 + 5)} for i in range(1)]
+        s.index_transcript(vid, vid, snippets)
+    yield s
+    s.drop_collection()
+
+
+def test_index_lists_and_deletes_videos(svc):
+    assert {v["video_id"] for v in svc.list_videos()} == {"vid_space", "vid_cook", "vid_bank"}
+    assert svc.index_transcript("vid_cook", "vid_cook", [{"text": "Whisk the eggs.", "start": 0.0, "end": 5.0}]) == 1
+    assert sum(d.metadata["video_id"] == "vid_cook" for d in svc.all_chunks) == 1  # re-index replaced, not duplicated
+    assert svc.delete_video("nope")["deleted_chunks"] == 0
+
+
+@pytest.mark.parametrize("flags", [
+    dict(use_dense=True, use_bm25=False),
+    dict(use_dense=False, use_bm25=True),
+    dict(use_dense=True, use_bm25=True),
+])
+def test_retrieval_finds_the_right_video(svc, flags):
+    top = svc.retrieve("depositors panic and withdraw savings", top_k=1, use_reranker=False, expand_query=False, **flags)
+    assert top[0][0].metadata["video_id"] == "vid_bank"
+    assert top[0][0].metadata["end_seconds"] == 5.0
+
+
+def test_video_filter_is_applied(svc):
+    res = svc.retrieve("depositors panic", ["vid_space"], top_k=5, use_reranker=False, expand_query=False)
+    assert res and all(d.metadata["video_id"] == "vid_space" for d, _ in res)
+
+
+def test_expansions_are_fused_in_one_query(svc):
+    res = svc.retrieve("farewell", top_k=3, use_reranker=False, expansions=["depositors panic withdraw savings"])
+    assert res[0][0].metadata["video_id"] == "vid_bank"
 
 
 # ------------------------------------------------------------------ metrics

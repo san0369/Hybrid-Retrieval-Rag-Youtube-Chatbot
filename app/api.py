@@ -39,20 +39,20 @@ app.add_middleware(
 
 @app.get("/health")
 def health():
-    chroma_status = "ok"
+    db_status = "ok"
     video_count = 0
     try:
         videos = get_rag_service().list_videos()
         video_count = len(videos)
     except Exception as exc:
-        chroma_status = f"error: {exc}"
+        db_status = f"error: {exc}"
 
     api_key_set = bool(os.getenv("GOOGLE_API_KEY", "").strip())
-    status = "ok" if chroma_status == "ok" and api_key_set else "degraded"
+    status = "ok" if db_status == "ok" and api_key_set else "degraded"
 
     return {
         "status": status,
-        "chroma": chroma_status,
+        "vector_db": db_status,
         "api_key_set": api_key_set,
         "video_count": video_count,
     }

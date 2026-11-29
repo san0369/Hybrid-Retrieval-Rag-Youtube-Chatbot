@@ -15,7 +15,7 @@ when it comes from the labelled video and its time range overlaps the labelled
 answer span. Because labels are timestamps (not chunk IDs), the same question
 set stays valid when you change chunk size or overlap.
 
-Every index setting is built in a throwaway in-memory Chroma collection from
+Every index setting is built in a throwaway in-memory Qdrant collection from
 cached transcripts (data/transcripts/), so your real index is never modified.
 
 This measures retrieval only, not whether the generated answers are faithful.
@@ -37,7 +37,7 @@ from itertools import product
 from pathlib import Path
 from typing import Optional
 
-from app.config import CHUNK_CHARS, CHUNK_OVERLAP, EMBEDDING_MODEL
+from app.config import CHUNK_CHARS, CHUNK_OVERLAP, EMBEDDING_MODEL, TRANSCRIPT_DIR
 from app.rag import RAGService, _extract_text, _tokenize, build_chunks
 from app.youtube import load_or_fetch_transcript
 
@@ -134,8 +134,9 @@ def _corpus_video_ids(explicit: Optional[list[str]], cases: list[Case] = ()) -> 
     for c in cases:
         ids += [s.video_id for s in c.relevant]
     if not explicit:
-        # Include everything in the live index so other videos act as distractors.
-        ids += [v["video_id"] for v in RAGService().list_videos()]
+        # Include every cached transcript so other videos act as distractors. This reads the
+        # transcript cache, so evaluation needs no running vector database.
+        ids += sorted(f.stem for f in TRANSCRIPT_DIR.glob("*.json"))
     return list(dict.fromkeys(ids))
 
 
@@ -152,7 +153,7 @@ def _load_transcripts(video_ids: list[str], language: str) -> dict[str, dict]:
 def _build_index(transcripts: dict[str, dict], embedding_model: str, chunk_chars: int, overlap: float) -> RAGService:
     svc = RAGService(
         collection_name=f"eval_{uuid.uuid4().hex[:12]}",
-        persist_dir=None,
+        in_memory=True,
         embedding_model=embedding_model,
         chunk_chars=chunk_chars,
         chunk_overlap=overlap,
@@ -274,7 +275,7 @@ def run(args: argparse.Namespace) -> None:
             print(f"   {cfg_name:<22} hit={row['hit']:.3f} recall={row['recall']:.3f} "
                   f"mrr={row['mrr']:.3f} ndcg={row['ndcg']:.3f} p50={row['p50_ms']:.0f}ms")
 
-        svc.vectorstore.delete_collection()
+        svc.drop_collection()
 
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
     report = _markdown_report(rows, args.k, len(transcripts), len(cases), "expand" in args.configs)
@@ -368,7 +369,7 @@ def generate(args: argparse.Namespace) -> None:
     if not video_ids:
         raise SystemExit("No videos found. Index some videos first or pass --videos ID1,ID2.")
     transcripts = _load_transcripts(video_ids, args.language)
-    llm = RAGService(collection_name=f"gen_{uuid.uuid4().hex[:8]}", persist_dir=None)._get_llm()
+    llm = RAGService(collection_name=f"gen_{uuid.uuid4().hex[:8]}", in_memory=True)._get_llm()
 
     out_path = Path(args.out)
     cases: list[dict] = json.loads(out_path.read_text(encoding="utf-8")) if out_path.exists() else []
@@ -433,14 +434,14 @@ def main(argv: Optional[list[str]] = None) -> None:
     p_run.add_argument("--chunk-sizes", default=str(CHUNK_CHARS))
     p_run.add_argument("--overlaps", default=str(CHUNK_OVERLAP))
     p_run.add_argument("--embedding-models", default=EMBEDDING_MODEL)
-    p_run.add_argument("--videos", help="comma-separated corpus video IDs (default: question videos + live index)")
+    p_run.add_argument("--videos", help="comma-separated corpus video IDs (default: question videos + every cached transcript)")
     p_run.add_argument("--language", default="en")
     p_run.add_argument("--out-dir", default="evaluation/results")
     p_run.add_argument("--sleep", type=float, default=0.0, help="seconds between LLM calls (rate limits)")
     p_run.set_defaults(func=run)
 
     p_gen = sub.add_parser("generate", help="draft a labelled question set with the LLM")
-    p_gen.add_argument("--videos", help="comma-separated video IDs (default: all videos in the live index)")
+    p_gen.add_argument("--videos", help="comma-separated video IDs (default: every cached transcript)")
     p_gen.add_argument("--per-video", type=int, default=5)
     p_gen.add_argument("--out", default="evaluation/questions.generated.json")
     p_gen.add_argument("--language", default="en")
